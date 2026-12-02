@@ -1,16 +1,33 @@
 import streamlit as st
 import pandas as pd
 
-from model_loader import load_assets
-from predictor import predict_recipe
+from model_loader import load_assets, load_domain
+from predictor import predict_recipe, nearest_distance
+from optimizer import optimize_random_search, check_spec
 
 
 st.set_page_config(page_title="ML Compounder", layout="wide")
 
-model, feature_columns, target_columns, epdm_cols, other_cols = load_assets()
+
+@st.cache_resource
+def _assets():
+    return load_assets()
+
+
+@st.cache_resource
+def _domain():
+    return load_domain()
+
+
+model, feature_columns, target_columns, epdm_cols, other_cols = _assets()
+domain = _domain()
 
 st.title("ML Compounder")
 st.caption("AI-Powered Rubber Formulation Platform")
+
+if domain is None:
+    st.error("domain.pkl bulunamadı. Önce `python train_hybrid.py rubbermind_clean.csv` çalıştırın.")
+    st.stop()
 
 tab_predict, tab_opt = st.tabs([
     "📈 Property Prediction",
@@ -73,6 +90,15 @@ with tab_predict:
             use_container_width=True
         )
 
+        dist = float(nearest_distance(df_norm.values, domain["X_norm"])[0])
+        if dist <= domain["threshold"]:
+            st.success(f"Reçete eğitim verisinin kapsadığı bölgede (uzaklık {dist:.1f}, limit {domain['threshold']:.1f}).")
+        else:
+            st.warning(
+                f"Reçete eğitim verisinden uzak (uzaklık {dist:.1f}, limit {domain['threshold']:.1f}). "
+                "Tahminler extrapolasyon, güvenilirliği düşük."
+            )
+
 
 with tab_opt:
     st.header("Recipe Optimization")
@@ -91,20 +117,22 @@ with tab_opt:
     for prop in target_columns:
         c1, c2, c3, c4 = st.columns([1, 3, 2, 2])
 
-        use = c1.checkbox("", value=False, key=f"opt_use_{prop}")
+        use = c1.checkbox("Use", value=False, key=f"opt_use_{prop}", label_visibility="collapsed")
         c2.write(prop)
 
         condition = c3.selectbox(
-            "",
+            "Condition",
             ["=", ">=", "<="],
-            key=f"opt_cond_{prop}"
+            key=f"opt_cond_{prop}",
+            label_visibility="collapsed"
         )
 
         target = c4.number_input(
-            "",
+            "Target",
             value=0.0,
             step=1.0,
-            key=f"opt_target_{prop}"
+            key=f"opt_target_{prop}",
+            label_visibility="collapsed"
         )
 
         specs[prop] = {
@@ -131,7 +159,7 @@ with tab_opt:
         cure_max = st.number_input("Max S+Accelerators", value=10.0, step=0.5)
         max_total_phr = st.number_input("Max Total PHR", value=450.0, step=25.0)
 
-    st.info("Optimizer generates PHR recipes. Before prediction, recipes are automatically normalized to % for the model.")
+    st.info("Candidates are built from blends of real training recipes; PHR recipes are normalized to % before prediction.")
 
     st.subheader("Ingredient Availability")
 
@@ -187,7 +215,8 @@ with tab_opt:
                     active=active,
                     limits=limits,
                     n_candidates=n_candidates,
-                    n_results=5
+                    n_results=5,
+                    domain=domain
                 )
 
             st.subheader("Suggested Formulations")
@@ -196,13 +225,14 @@ with tab_opt:
                 score = result["score"]
                 recipe = result["recipe"]
                 pred = result["prediction"]
-                total_phr = result["total_phr"]
+                res_total_phr = result["total_phr"]
 
                 st.markdown(f"### Alternative {i}")
 
-                m1, m2 = st.columns(2)
+                m1, m2, m3 = st.columns(3)
                 m1.metric("Compatibility Score", f"{max(0, 100 - score * 100):.1f} / 100")
-                m2.metric("Total PHR", f"{total_phr:.1f}")
+                m2.metric("Total PHR", f"{res_total_phr:.1f}")
+                m3.metric("Training domain", "Inside ✅" if result["in_domain"] else "Outside ⚠️")
 
                 left, right = st.columns(2)
 
@@ -235,7 +265,7 @@ with tab_opt:
 
                         rows.append({
                             "Property": prop,
-                            "Predicted": predicted,
+                            "Predicted": round(float(predicted), 3),
                             "Spec": spec_text,
                             "Status": status
                         })
